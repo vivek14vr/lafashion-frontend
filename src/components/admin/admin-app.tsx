@@ -114,37 +114,52 @@ function relationId(value: unknown): string {
   return ''
 }
 
-function withAdminPreviewUrl(doc: Doc): Doc {
-  const sizes = doc.sizes as Record<string, { url?: unknown }> | undefined
-  const generatedThumbnail = sizes?.adminThumbnail?.url
-
-  if (typeof generatedThumbnail === 'string' && generatedThumbnail) {
-    return { ...doc, url: generatedThumbnail }
-  }
-
-  const rawUrl = typeof doc.url === 'string' ? doc.url : ''
-  if (!rawUrl) return doc
-
+function normalizeAdminPreviewUrl(rawUrl: string, filename?: unknown, prefix?: unknown): string {
   try {
-    const url = new URL(rawUrl)
+    const url = new URL(rawUrl, 'http://payload.local')
     if (url.pathname.startsWith('/api/media/file/')) {
-      // Payload's protected file route may be serialized with the backend,
-      // apex, www, or an EC2 hostname. Always preview it through this app's
-      // same-origin proxy so local and production admin sessions work alike.
-      return { ...doc, url: `${url.pathname}${url.search}` }
+      return `${url.pathname}${url.search}`
     }
     if (url.hostname === 'res.cloudinary.com' && url.pathname.includes('/image/upload/')) {
       url.pathname = url.pathname.replace(
         '/image/upload/',
         '/image/upload/w_360,h_360,c_fill,f_auto,q_auto/',
       )
-      return { ...doc, url: url.toString() }
+      url.searchParams.delete('prefix')
+      return url.toString()
+    }
+    if (url.hostname.includes('amazonaws.com') && filename) {
+      const prefixQuery = prefix ? `?prefix=${encodeURIComponent(String(prefix))}` : ''
+      return `/api/media/file/${encodeURIComponent(String(filename))}${prefixQuery}`
     }
   } catch {
     // Relative and non-standard URLs are already suitable for the existing proxy.
   }
+  return rawUrl
+}
 
-  return doc
+function withAdminPreviewUrl(doc: Doc): Doc {
+  const sizes = doc.sizes as Record<string, { filename?: unknown; url?: unknown }> | undefined
+  const generatedThumbnail = sizes?.adminThumbnail
+
+  if (typeof generatedThumbnail?.url === 'string' && generatedThumbnail.url) {
+    return {
+      ...doc,
+      url: normalizeAdminPreviewUrl(
+        generatedThumbnail.url,
+        generatedThumbnail.filename || doc.filename,
+        doc.prefix,
+      ),
+    }
+  }
+
+  const rawUrl = typeof doc.url === 'string' ? doc.url : ''
+  if (!rawUrl) return doc
+  return { ...doc, url: normalizeAdminPreviewUrl(rawUrl, doc.filename, doc.prefix) }
+}
+
+function mergeMediaDocs(...lists: Doc[][]): Doc[] {
+  return Array.from(new Map(lists.flat().map((item) => [item.id, item])).values())
 }
 
 function isPrivatePressMedia(doc: Doc | undefined): boolean {
@@ -373,7 +388,7 @@ function CollectionPage({ slug }: { slug: string }) {
   const fieldLabel = (column: string) => column.replace(/([A-Z])/g, ' $1').replace(/^./, (character) => character.toUpperCase())
   const recordLabel = data ? `${data.totalDocs} ${data.totalDocs === 1 ? 'record' : 'records'}` : 'Loading records…'
   const statuses = [{ label: 'New submission', value: 'new' }, { label: 'Contacted', value: 'contacted' }, { label: 'Shortlisted', value: 'shortlisted' }, { label: 'Approved', value: 'approved' }, { label: 'Rejected', value: 'rejected' }, { label: 'Archived', value: 'archived' }]
-  return <><div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>{title}</h1><p className="admin-muted">{readOnly ? 'Review submissions and move each applicant through your workflow.' : 'Manage the content shown across the public website.'}</p></div>{!readOnly && <Link href={`/admin/${slug}/new`} className="admin-primary">Create new</Link>}</div><div className="admin-toolbar"><label className="sr-only" htmlFor="admin-record-search">Search records</label><input id="admin-record-search" placeholder={slug === 'press-releases' ? 'Search by title, designer, or brand' : 'Search by title or email'} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void load(query, statusFilter, dateFrom, dateTo)} />{isSubmission ? <><label className="sr-only" htmlFor="admin-status-filter">Filter by submission status</label><select id="admin-status-filter" className="admin-filter-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="">All statuses</option>{statuses.map((status) => <option key={status.value} value={status.value}>{status.label}</option>)}</select><label className="admin-date-filter">From<input aria-label="Submitted from" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} /></label><label className="admin-date-filter">To<input aria-label="Submitted to" type="date" value={dateTo} min={dateFrom || undefined} onChange={(e) => setDateTo(e.target.value)} /></label></> : null}<button type="button" className="admin-secondary" onClick={() => void load(query, statusFilter, dateFrom, dateTo)}>Apply filters</button>{isSubmission ? <button type="button" className="admin-secondary admin-download" disabled={exporting} onClick={() => void downloadCsv()}><Download size={16} />{exporting ? 'Preparing…' : 'Download CSV'}</button> : null}</div>{error ? <p className="admin-error" role="alert">{error}</p> : null}<div className="admin-table-meta"><strong>{recordLabel}</strong><span>{data?.docs.length ? 'Select Open to review the full record.' : 'Your saved records will appear here.'}</span></div><div className="admin-table-wrap"><table><caption className="sr-only">{title}</caption><thead><tr>{columns.map((column) => <th key={column} scope="col">{fieldLabel(column)}</th>)}<th scope="col">Action</th></tr></thead><tbody>{data?.docs.map((doc) => <tr key={doc.id}>{columns.map((column) => <td key={column}>{column === 'status' && isSubmission ? <select className="admin-status-select" aria-label={`Update status for ${text(doc.title || doc.email || doc.id)}`} value={String(doc.status || 'new')} disabled={updatingStatus === doc.id} onChange={(event) => void updateSubmissionStatus(doc, event.target.value)}>{statuses.map((status) => <option key={status.value} value={status.value}>{status.label}</option>)}</select> : text(doc[column])}</td>)}<td><div className="admin-table-actions"><Link className="admin-table-link" href={`/admin/${slug}/${doc.id}`}>Open<span className="sr-only"> {text(doc.title || doc.email || doc.id)}</span></Link>{slug === 'events' || slug === 'press-releases' ? <button type="button" className="admin-table-delete" disabled={deleting === doc.id} onClick={() => void removeRecord(doc)}>{deleting === doc.id ? 'Deleting…' : 'Delete'}</button> : null}</div></td></tr>)}</tbody></table>{data && data.docs.length === 0 ? <div className="admin-empty">No records found. Try a different search or create a new record.</div> : null}</div></>
+  return <><div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>{title}</h1><p className="admin-muted">{readOnly ? 'Review submissions and move each applicant through your workflow.' : 'Manage the content shown across the public website.'}</p></div>{!readOnly && <Link href={`/admin/${slug}/new`} className="admin-primary">Create new</Link>}</div><div className="admin-toolbar"><label className="sr-only" htmlFor="admin-record-search">Search records</label><input id="admin-record-search" placeholder={slug === 'press-releases' ? 'Search by title, designer, or brand' : 'Search by title or email'} value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void load(query, statusFilter, dateFrom, dateTo)} />{isSubmission ? <><label className="sr-only" htmlFor="admin-status-filter">Filter by submission status</label><select id="admin-status-filter" className="admin-filter-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="">All statuses</option>{statuses.map((status) => <option key={status.value} value={status.value}>{status.label}</option>)}</select><label className="admin-date-filter">From<input aria-label="Submitted from" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} /></label><label className="admin-date-filter">To<input aria-label="Submitted to" type="date" value={dateTo} min={dateFrom || undefined} onChange={(e) => setDateTo(e.target.value)} /></label></> : null}<button type="button" className="admin-secondary" onClick={() => void load(query, statusFilter, dateFrom, dateTo)}>Apply filters</button>{isSubmission ? <button type="button" className="admin-secondary admin-download" disabled={exporting} onClick={() => void downloadCsv()}><Download size={16} />{exporting ? 'Preparing…' : 'Download CSV'}</button> : null}</div>{error ? <p className="admin-error" role="alert">{error}</p> : null}<div className="admin-table-meta"><strong>{recordLabel}</strong><span>{data?.docs.length ? `Select ${slug === 'galleries' ? 'Edit' : 'Open'} to review the full record.` : 'Your saved records will appear here.'}</span></div><div className="admin-table-wrap"><table><caption className="sr-only">{title}</caption><thead><tr>{columns.map((column) => <th key={column} scope="col">{fieldLabel(column)}</th>)}<th scope="col">Action</th></tr></thead><tbody>{data?.docs.map((doc) => <tr key={doc.id}>{columns.map((column) => <td key={column}>{column === 'status' && isSubmission ? <select className="admin-status-select" aria-label={`Update status for ${text(doc.title || doc.email || doc.id)}`} value={String(doc.status || 'new')} disabled={updatingStatus === doc.id} onChange={(event) => void updateSubmissionStatus(doc, event.target.value)}>{statuses.map((status) => <option key={status.value} value={status.value}>{status.label}</option>)}</select> : text(doc[column])}</td>)}<td><div className="admin-table-actions"><Link className="admin-table-link" href={`/admin/${slug}/${doc.id}`}>{slug === 'galleries' ? 'Edit' : 'Open'}<span className="sr-only"> {text(doc.title || doc.email || doc.id)}</span></Link>{slug === 'events' || slug === 'press-releases' ? <button type="button" className="admin-table-delete" disabled={deleting === doc.id} onClick={() => void removeRecord(doc)}>{deleting === doc.id ? 'Deleting…' : 'Delete'}</button> : null}</div></td></tr>)}</tbody></table>{data && data.docs.length === 0 ? <div className="admin-empty">No records found. Try a different search or create a new record.</div> : null}</div></>
 }
 
 function RecordDetailPage({ slug, id }: { slug: string; id: string }) {
@@ -405,16 +420,27 @@ function EventForm({ id }: { id?: string }) {
   const { startLoading } = useAdminLoader()
   const [data, setData] = useState<EventFormData>({ title: '', date: '', venue: '', excerpt: '', ticketUrl: '', portraitImage: '', bannerImage: '' })
   const [media, setMedia] = useState<Doc[]>([])
+  const [mediaPage, setMediaPage] = useState(1)
+  const [mediaTotalPages, setMediaTotalPages] = useState(1)
+  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   useEffect(() => {
     let active = true
     const stopLoading = startLoading(id ? 'Loading event…' : 'Loading event form…')
     const eventRequest = id ? api(`/events/${id}?depth=1`) : Promise.resolve(null)
-    void Promise.all([api('/media?limit=200&sort=-createdAt'), eventRequest])
+    void Promise.all([api('/media?limit=200&page=1&sort=-createdAt'), eventRequest])
       .then(([mediaResponse, event]) => {
         if (!active) return
-        setMedia(mediaResponse.docs || [])
+        const pageDocs = (mediaResponse.docs || []).map(withAdminPreviewUrl)
+        const selectedDocs = event
+          ? [event.portraitImage, event.bannerImage]
+              .filter((item): item is Doc => Boolean(item && typeof item === 'object' && 'id' in item))
+              .map(withAdminPreviewUrl)
+          : []
+        setMedia(mergeMediaDocs(pageDocs, selectedDocs))
+        setMediaPage(Number(mediaResponse.page || 1))
+        setMediaTotalPages(Number(mediaResponse.totalPages || 1))
         if (event) setData({
           title: String(event.title || ''),
           date: floatingEventDateTime(event.date),
@@ -429,6 +455,21 @@ function EventForm({ id }: { id?: string }) {
       .finally(stopLoading)
     return () => { active = false }
   }, [id, startLoading])
+  async function loadMoreMedia() {
+    if (loadingMoreMedia || mediaPage >= mediaTotalPages) return
+    setLoadingMoreMedia(true)
+    try {
+      const nextPage = mediaPage + 1
+      const response = await api(`/media?limit=200&page=${nextPage}&sort=-createdAt`)
+      setMedia((current) => mergeMediaDocs(current, (response.docs || []).map(withAdminPreviewUrl)))
+      setMediaPage(Number(response.page || nextPage))
+      setMediaTotalPages(Number(response.totalPages || mediaTotalPages))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load more images.')
+    } finally {
+      setLoadingMoreMedia(false)
+    }
+  }
   async function save(event: React.FormEvent) {
     event.preventDefault(); setSaving(true); setError(''); const stopLoading = startLoading(id ? 'Saving event…' : 'Publishing event…')
     try {
@@ -438,23 +479,113 @@ function EventForm({ id }: { id?: string }) {
   }
   const field = (name: keyof typeof data, label: string, type = 'text') => <label className="admin-form"><span>{label}</span><input required={['title', 'date', 'venue', 'excerpt'].includes(name)} type={type} value={data[name]} onChange={(event) => setData((current) => ({ ...current, [name]: event.target.value }))} /></label>
   const action = id ? 'Save changes' : 'Publish event'
-  return <form className="admin-form admin-event-form" onSubmit={save}><div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>{id ? 'Edit event' : 'Create event'}</h1><p className="admin-muted">{id ? 'Update the event details shown on the public website.' : 'Add and publish a runway night or fashion event to the website.'}</p></div><div className="admin-page-heading__actions">{id ? <Link href="/admin/events" className="admin-secondary">Cancel</Link> : null}<button className="admin-primary" disabled={saving}>{saving ? 'Saving…' : action}</button></div></div>{error ? <p className="admin-error">{error}</p> : null}<div className="admin-event-details">{field('title', 'Event title')}{field('date', 'Date & time', 'datetime-local')}{field('venue', 'Venue')}{field('excerpt', 'Summary')}{field('ticketUrl', 'Ticket booking URL')}</div><div className="admin-event-images"><MediaChoice label="Portrait image" required value={data.portraitImage} media={media} onChange={(value) => setData((current) => ({ ...current, portraitImage: value }))} /><MediaChoice label="Banner image" required value={data.bannerImage} media={media} onChange={(value) => setData((current) => ({ ...current, bannerImage: value }))} /></div><div className="admin-form-actions"><button className="admin-primary" disabled={saving}>{saving ? 'Saving…' : action}</button></div></form>
+  return <form className="admin-form admin-event-form" onSubmit={save}><div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>{id ? 'Edit event' : 'Create event'}</h1><p className="admin-muted">{id ? 'Update the event details shown on the public website.' : 'Add and publish a runway night or fashion event to the website.'}</p></div><div className="admin-page-heading__actions">{id ? <Link href="/admin/events" className="admin-secondary">Cancel</Link> : null}<button className="admin-primary" disabled={saving}>{saving ? 'Saving…' : action}</button></div></div>{error ? <p className="admin-error">{error}</p> : null}<div className="admin-event-details">{field('title', 'Event title')}{field('date', 'Date & time', 'datetime-local')}{field('venue', 'Venue')}{field('excerpt', 'Summary')}{field('ticketUrl', 'Ticket booking URL')}</div><div className="admin-event-images"><MediaChoice label="Portrait image" required value={data.portraitImage} media={media} onChange={(value) => setData((current) => ({ ...current, portraitImage: value }))} onLoadMore={loadMoreMedia} hasMore={mediaPage < mediaTotalPages} loadingMore={loadingMoreMedia} /><MediaChoice label="Banner image" required value={data.bannerImage} media={media} onChange={(value) => setData((current) => ({ ...current, bannerImage: value }))} onLoadMore={loadMoreMedia} hasMore={mediaPage < mediaTotalPages} loadingMore={loadingMoreMedia} /></div><div className="admin-form-actions"><button className="admin-primary" disabled={saving}>{saving ? 'Saving…' : action}</button></div></form>
 }
 
-function GalleryForm() {
+type GalleryFormData = {
+  title: string
+  source: string
+  event: string
+  date: string
+  location: string
+  excerpt: string
+  coverImage: string
+  images: string[]
+  published: boolean
+}
+
+function GalleryForm({ id }: { id?: string }) {
   const router = useRouter()
   const { startLoading } = useAdminLoader()
-  const [data, setData] = useState({ title: '', source: 'standalone', event: '', date: '', location: '', excerpt: '', coverImage: '', images: [] as string[] })
+  const [data, setData] = useState<GalleryFormData>({ title: '', source: 'standalone', event: '', date: '', location: '', excerpt: '', coverImage: '', images: [], published: true })
   const [media, setMedia] = useState<Doc[]>([])
+  const [mediaPage, setMediaPage] = useState(1)
+  const [mediaTotalPages, setMediaTotalPages] = useState(1)
+  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false)
   const [events, setEvents] = useState<Doc[]>([])
   const [folders, setFolders] = useState<string[]>([])
   const [pickerFolder, setPickerFolder] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  useEffect(() => { void Promise.all([api('/media?limit=200&sort=-createdAt'), api('/globals/media-folders').catch(() => ({ folders: [] })), api('/events?limit=200&sort=-date')]).then(([mediaData, folderData, eventData]) => { setMedia(mediaData.docs || []); setFolders((folderData.folders || []).map((folder: { name: string }) => folder.name).filter(Boolean)); setEvents(eventData.docs || []) }).catch(() => undefined) }, [])
+  useEffect(() => {
+    let active = true
+    const galleryRequest = id ? api(`/galleries/${id}?depth=1`) : Promise.resolve(null)
+    void Promise.all([
+      api('/media?limit=200&page=1&sort=-createdAt'),
+      api('/globals/media-folders').catch(() => ({ folders: [] })),
+      api('/events?limit=200&sort=-date'),
+      galleryRequest,
+    ]).then(([mediaData, folderData, eventData, gallery]) => {
+      if (!active) return
+      const loadedMedia = (mediaData.docs || []).map(withAdminPreviewUrl)
+      const selectedMedia = gallery
+        ? [gallery.coverImage, ...(Array.isArray(gallery.images) ? gallery.images : [])]
+            .filter((item): item is Doc => Boolean(item && typeof item === 'object' && 'id' in item))
+            .map(withAdminPreviewUrl)
+        : []
+      const existingCover = gallery?.coverImage && typeof gallery.coverImage === 'object'
+        ? withAdminPreviewUrl(gallery.coverImage as Doc)
+        : null
+      const mediaWithSelected = mergeMediaDocs(loadedMedia, selectedMedia)
+      const mediaWithCover = existingCover && !mediaWithSelected.some((item: Doc) => item.id === existingCover.id)
+        ? [...mediaWithSelected, existingCover]
+        : mediaWithSelected
+      setMedia(mediaWithCover)
+      setMediaPage(Number(mediaData.page || 1))
+      setMediaTotalPages(Number(mediaData.totalPages || 1))
+      setFolders((folderData.folders || []).map((folder: { name: string }) => folder.name).filter(Boolean))
+      setEvents(eventData.docs || [])
+      if (gallery) {
+        setData({
+          title: String(gallery.title || ''),
+          source: String(gallery.source || 'standalone'),
+          event: relationId(gallery.event),
+          date: String(gallery.date || '').slice(0, 10),
+          location: String(gallery.location || ''),
+          excerpt: String(gallery.excerpt || ''),
+          coverImage: relationId(gallery.coverImage),
+          images: Array.isArray(gallery.images) ? gallery.images.map(relationId).filter(Boolean) : [],
+          published: Boolean(gallery.published),
+        })
+      }
+    }).catch((err) => {
+      if (active) setError(err instanceof Error ? err.message : 'Could not load the gallery.')
+    })
+    return () => { active = false }
+  }, [id])
+  async function loadMoreMedia() {
+    if (loadingMoreMedia || mediaPage >= mediaTotalPages) return
+    setLoadingMoreMedia(true)
+    try {
+      const nextPage = mediaPage + 1
+      const response = await api(`/media?limit=200&page=${nextPage}&sort=-createdAt`)
+      setMedia((current) => mergeMediaDocs(current, (response.docs || []).map(withAdminPreviewUrl)))
+      setMediaPage(Number(response.page || nextPage))
+      setMediaTotalPages(Number(response.totalPages || mediaTotalPages))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load more images.')
+    } finally {
+      setLoadingMoreMedia(false)
+    }
+  }
   async function save(event: React.FormEvent) {
-    event.preventDefault(); setSaving(true); setError(''); const stopLoading = startLoading('Creating gallery…')
-    try { await api('/galleries', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...data, event: data.source === 'platform' ? data.event : null, published: true }) }); router.replace('/admin/galleries') } catch (err) { setError(err instanceof Error ? err.message : 'Could not create gallery.') } finally { setSaving(false); stopLoading() }
+    event.preventDefault(); setSaving(true); setError(''); const stopLoading = startLoading(id ? 'Saving gallery…' : 'Creating gallery…')
+    try {
+      const { published, ...galleryData } = data
+      await api(id ? `/galleries/${id}` : '/galleries', {
+        method: id ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...galleryData,
+          event: data.source === 'platform' && data.event ? data.event : null,
+          published: id ? published : true,
+        }),
+      })
+      router.replace('/admin/galleries')
+    } catch (err) {
+      if (err instanceof Error && err.message === 'AUTH_REQUIRED') router.replace('/login')
+      else setError(err instanceof Error ? err.message : `Could not ${id ? 'save' : 'create'} gallery.`)
+    } finally { setSaving(false); stopLoading() }
   }
   function toggleImage(id: string) { setData((current) => ({ ...current, images: current.images.includes(id) ? current.images.filter((item) => item !== id) : [...current.images, id] })) }
   const visibleMedia = media.filter((image) => pickerFolder === '__unsorted__' ? !image.folder : image.folder === pickerFolder)
@@ -463,7 +594,8 @@ function GalleryForm() {
   function toggleFolderImages() { setData((current) => ({ ...current, images: allVisibleSelected ? current.images.filter((id) => !visibleIds.includes(id)) : Array.from(new Set([...current.images, ...visibleIds])) })) }
   const folderCards = [{ id: '__unsorted__', name: 'Unsorted' }, ...folders.map((folder) => ({ id: folder, name: folder }))]
   const field = (name: 'title' | 'date' | 'location' | 'excerpt', label: string, required = false) => <label className="admin-form"><span>{label}{required ? ' *' : ' (optional)'}</span><input required={required} value={data[name]} onChange={(event) => setData((current) => ({ ...current, [name]: event.target.value }))} /></label>
-  return <form className="admin-form admin-gallery-form" onSubmit={save}><div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>Create gallery</h1><p className="admin-muted">Create a photo archive for a past fashion show.</p></div><button className="admin-primary" disabled={saving || !data.images.length}>{saving ? 'Creating…' : 'Create gallery'}</button></div>{error ? <p className="admin-error">{error}</p> : null}<div className="admin-gallery-details">{field('title', 'Gallery title', true)}<label className="admin-form"><span>Gallery type *</span><select required value={data.source} onChange={(event) => setData((current) => ({ ...current, source: event.target.value, event: event.target.value === 'platform' ? current.event : '' }))}><option value="standalone">Standalone past show</option><option value="platform">Linked to a platform event</option></select></label>{data.source === 'platform' ? <label className="admin-form"><span>Link to past event (optional)</span><select value={data.event} onChange={(event) => setData((current) => ({ ...current, event: event.target.value }))}><option value="">No linked event</option>{events.map((event) => <option value={event.id} key={event.id}>{String(event.title || event.id)}{event.date ? ` — ${new Date(String(event.date)).toLocaleDateString()}` : ''}</option>)}</select>{events.length === 0 ? <small className="admin-muted">No events are available yet.</small> : null}</label> : null}{field('date', 'Show date')}{field('location', 'Location')}{field('excerpt', 'Short blurb')}</div><MediaChoice label="Cover image (optional)" value={data.coverImage} media={media} onChange={(value) => setData((current) => ({ ...current, coverImage: value }))} /><section className="admin-gallery-picker"><div className="admin-gallery-picker__heading"><div><h2>Gallery photos</h2><p className="admin-muted">Choose images from one folder. Selected: {data.images.length}</p></div>{pickerFolder ? <div className="admin-gallery-picker__actions"><button type="button" className="admin-secondary" onClick={toggleFolderImages}>{allVisibleSelected ? 'Clear folder selection' : `Select all ${visibleMedia.length} images`}</button><button type="button" className="admin-secondary" onClick={() => setPickerFolder('')}>← Back to folders</button></div> : null}</div>{pickerFolder === '' ? <div className="admin-picker-folders">{folderCards.map((folder) => <button type="button" className="admin-picker-folder" key={folder.id} onClick={() => setPickerFolder(folder.id)}><FolderOpen size={20} /><strong>{folder.name}</strong><small>{media.filter((image) => folder.id === '__unsorted__' ? !image.folder : image.folder === folder.id).length} images</small></button>)}</div> : visibleMedia.length ? <div className="admin-destination-picker__grid">{visibleMedia.map((image) => { const selected = data.images.includes(image.id); return <label className={`admin-destination-image ${selected ? 'is-selected' : ''}`} key={image.id}><input type="checkbox" checked={selected} onChange={() => toggleImage(image.id)} /><span className="admin-destination-image__preview">{image.url ? <img src={String(image.url)} alt={String(image.filename || '')} /> : null}</span><small>{String(image.filename || image.id)}</small></label> })}</div> : <p className="admin-muted">No images in this folder yet.</p>}</section><div className="admin-form-actions"><button className="admin-primary" disabled={saving || !data.images.length}>{saving ? 'Creating…' : 'Create gallery'}</button></div></form>
+  const action = id ? 'Save changes' : 'Create gallery'
+  return <form className="admin-form admin-gallery-form" onSubmit={save}><div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>{id ? 'Edit gallery' : 'Create gallery'}</h1><p className="admin-muted">{id ? 'Update the gallery details and cover image shown on the public website.' : 'Create a photo archive for a past fashion show.'}</p></div><button className="admin-primary" disabled={saving || !data.images.length}>{saving ? (id ? 'Saving…' : 'Creating…') : action}</button></div>{error ? <p className="admin-error" role="alert">{error}</p> : null}<div className="admin-gallery-details">{field('title', 'Gallery title', true)}<label className="admin-form"><span>Gallery type *</span><select required value={data.source} onChange={(event) => setData((current) => ({ ...current, source: event.target.value, event: event.target.value === 'platform' ? current.event : '' }))}><option value="standalone">Standalone past show</option><option value="platform">Linked to a platform event</option></select></label>{data.source === 'platform' ? <label className="admin-form"><span>Link to past event (optional)</span><select value={data.event} onChange={(event) => setData((current) => ({ ...current, event: event.target.value }))}><option value="">No linked event</option>{events.map((event) => <option value={event.id} key={event.id}>{String(event.title || event.id)}{event.date ? ` — ${new Date(String(event.date)).toLocaleDateString()}` : ''}</option>)}</select>{events.length === 0 ? <small className="admin-muted">No events are available yet.</small> : null}</label> : null}{field('date', 'Show date')}{field('location', 'Location')}{field('excerpt', 'Short blurb')}</div><MediaChoice label="Cover image (optional)" value={data.coverImage} media={media} selectedMedia={media.find((item) => item.id === data.coverImage)} onChange={(value) => setData((current) => ({ ...current, coverImage: value }))} onLoadMore={loadMoreMedia} hasMore={mediaPage < mediaTotalPages} loadingMore={loadingMoreMedia} /><section className="admin-gallery-picker"><div className="admin-gallery-picker__heading"><div><h2>Gallery photos</h2><p className="admin-muted">Choose images from one folder. Selected: {data.images.length}</p></div>{pickerFolder ? <div className="admin-gallery-picker__actions"><button type="button" className="admin-secondary" onClick={toggleFolderImages}>{allVisibleSelected ? 'Clear folder selection' : `Select all ${visibleMedia.length} images`}</button><button type="button" className="admin-secondary" onClick={() => setPickerFolder('')}>← Back to folders</button></div> : null}</div>{pickerFolder === '' ? <div className="admin-picker-folders">{folderCards.map((folder) => <button type="button" className="admin-picker-folder" key={folder.id} onClick={() => setPickerFolder(folder.id)}><FolderOpen size={20} /><strong>{folder.name}</strong><small>{media.filter((image) => folder.id === '__unsorted__' ? !image.folder : image.folder === folder.id).length} images</small></button>)}</div> : visibleMedia.length ? <div className="admin-destination-picker__grid">{visibleMedia.map((image) => { const selected = data.images.includes(image.id); return <label className={`admin-destination-image ${selected ? 'is-selected' : ''}`} key={image.id}><input type="checkbox" checked={selected} onChange={() => toggleImage(image.id)} /><span className="admin-destination-image__preview">{image.url ? <img src={String(image.url)} alt={String(image.filename || '')} /> : null}</span><small>{String(image.filename || image.id)}</small></label> })}</div> : <p className="admin-muted">No images in this folder yet.</p>}{mediaPage < mediaTotalPages ? <div className="admin-media-pagination"><button type="button" className="admin-secondary" disabled={loadingMoreMedia} onClick={() => void loadMoreMedia()}>{loadingMoreMedia ? 'Loading…' : 'Load more images'}</button></div> : null}</section><div className="admin-form-actions"><button className="admin-primary" disabled={saving || !data.images.length}>{saving ? (id ? 'Saving…' : 'Creating…') : action}</button></div></form>
 }
 
 type PressReleaseFormData = {
@@ -861,7 +993,7 @@ function MediaChoice({ label, value, media, folderNames: configuredFolderNames =
     if (nextFolder && onLoadFolder) void onLoadFolder(nextFolder)
   }
   function chooseImage(id: string) { onChange(id); closePicker() }
-  return <div className="admin-form admin-media-choice"><span>{label}{required ? ' *' : ''}</span><div className={`admin-media-choice__control ${selected ? 'has-selection' : ''}`}>{selected ? <><div className="admin-media-choice__selected-image">{selected.url ? <img src={String(selected.url)} alt={String(selected.filename || '')} loading="lazy" decoding="async" /> : null}</div><div className="admin-media-choice__selected-copy"><strong>{String(selected.filename || selected.id)}</strong><small>{String(selected.folder && selected.folder !== '__unsorted__' ? selected.folder : 'Unsorted')}</small></div></> : <><span className="admin-media-choice__empty-icon"><Images size={21} /></span><div className="admin-media-choice__selected-copy"><strong>No image selected</strong><small>Choose from the media library</small></div></>}<div className="admin-media-choice__control-actions"><button ref={triggerRef} type="button" className="admin-secondary" onClick={() => setOpen(true)}>{selected ? 'Change image' : 'Choose image'}</button>{selected && !required ? <button type="button" className="admin-media-choice__remove" onClick={() => onChange('')}>Remove</button> : null}</div></div>{open ? <div className="admin-media-modal" role="dialog" aria-modal="true" aria-label={`${label} picker`}><button type="button" className="admin-media-modal__backdrop" aria-label="Close image picker" onClick={closePicker} /><section ref={panelRef} className="admin-media-modal__panel"><header className="admin-media-modal__header"><div><p className="admin-eyebrow">MEDIA LIBRARY</p><h2>{label}</h2><p className="admin-muted">{folder ? `Choose one image from ${folder === '__unsorted__' ? 'Unsorted' : folder}.` : 'Choose a folder to browse its images.'}</p></div><button type="button" className="admin-icon-button admin-media-modal__close" onClick={closePicker} aria-label="Close image picker"><X size={22} /></button></header><div className="admin-media-modal__body">{folder ? <div className="admin-media-choice__toolbar"><button type="button" className="admin-secondary" onClick={() => chooseFolder('')}>← Back to folders</button><small>{loadingFolder === folder ? 'Loading folder images…' : visibleMedia.length ? `${renderedMedia.length} of ${visibleMedia.length} images shown` : 'No images in this folder.'}</small></div> : null}{folder === '' ? <div className="admin-picker-folders">{folderCards.map((item) => <button type="button" className="admin-picker-folder" key={item.id} onClick={() => chooseFolder(item.id)}><FolderOpen size={20} /><strong>{item.name}</strong><small>{media.filter((image) => item.id === '__unsorted__' ? !image.folder || image.folder === '__unsorted__' : image.folder === item.id).length || 'Images available'}</small></button>)}</div> : loadingFolder === folder && !visibleMedia.length ? <p className="admin-muted">Loading private AWS images…</p> : visibleMedia.length ? <div className="admin-destination-picker__grid">{renderedMedia.map((image) => <button type="button" className={`admin-destination-image ${image.id === value ? 'is-selected' : ''}`} key={image.id} onClick={() => chooseImage(image.id)}><span className="admin-destination-image__preview">{image.url ? <img src={String(image.url)} alt={String(image.filename || '')} loading="lazy" decoding="async" /> : null}</span><small>{String(image.filename || image.id)}</small></button>)}</div> : <p className="admin-muted">No private AWS images found in this folder.</p>}{folder && visibleMedia.length > displayLimit ? <div className="admin-media-pagination"><span>More loaded images are hidden for performance.</span><button type="button" className="admin-secondary" onClick={() => setDisplayLimit((current) => current + 24)}>Show more loaded</button></div> : null}{hasMore && onLoadMore && !folder ? <div className="admin-media-pagination"><span>More media is available.</span><button type="button" className="admin-secondary" disabled={loadingMore} onClick={() => void onLoadMore()}>{loadingMore ? 'Loading…' : 'Load 24 more'}</button></div> : null}</div></section></div> : null}{required ? <input className="admin-media-choice__required" tabIndex={-1} required value={value} onChange={() => undefined} aria-label={label} /> : null}</div>
+  return <div className="admin-form admin-media-choice"><span>{label}{required ? ' *' : ''}</span><div className={`admin-media-choice__control ${selected ? 'has-selection' : ''}`}>{selected ? <><div className="admin-media-choice__selected-image">{selected.url ? <img src={String(selected.url)} alt={String(selected.filename || '')} loading="lazy" decoding="async" /> : null}</div><div className="admin-media-choice__selected-copy"><strong>{String(selected.filename || selected.id)}</strong><small>{String(selected.folder && selected.folder !== '__unsorted__' ? selected.folder : 'Unsorted')}</small></div></> : <><span className="admin-media-choice__empty-icon"><Images size={21} /></span><div className="admin-media-choice__selected-copy"><strong>No image selected</strong><small>Choose from the media library</small></div></>}<div className="admin-media-choice__control-actions"><button ref={triggerRef} type="button" className="admin-secondary" onClick={() => setOpen(true)}>{selected ? 'Change image' : 'Choose image'}</button>{selected && !required ? <button type="button" className="admin-media-choice__remove" onClick={() => onChange('')}>Remove</button> : null}</div></div>{open ? <div className="admin-media-modal" role="dialog" aria-modal="true" aria-label={`${label} picker`}><button type="button" className="admin-media-modal__backdrop" aria-label="Close image picker" onClick={closePicker} /><section ref={panelRef} className="admin-media-modal__panel"><header className="admin-media-modal__header"><div><p className="admin-eyebrow">MEDIA LIBRARY</p><h2>{label}</h2><p className="admin-muted">{folder ? `Choose one image from ${folder === '__unsorted__' ? 'Unsorted' : folder}.` : 'Choose a folder to browse its images.'}</p></div><button type="button" className="admin-icon-button admin-media-modal__close" onClick={closePicker} aria-label="Close image picker"><X size={22} /></button></header><div className="admin-media-modal__body">{folder ? <div className="admin-media-choice__toolbar"><button type="button" className="admin-secondary" onClick={() => chooseFolder('')}>← Back to folders</button><small>{loadingFolder === folder ? 'Loading folder images…' : visibleMedia.length ? `${renderedMedia.length} of ${visibleMedia.length} images shown` : 'No images in this folder.'}</small></div> : null}{folder === '' ? <div className="admin-picker-folders">{folderCards.map((item) => <button type="button" className="admin-picker-folder" key={item.id} onClick={() => chooseFolder(item.id)}><FolderOpen size={20} /><strong>{item.name}</strong><small>{media.filter((image) => item.id === '__unsorted__' ? !image.folder || image.folder === '__unsorted__' : image.folder === item.id).length || 'Images available'}</small></button>)}</div> : loadingFolder === folder && !visibleMedia.length ? <p className="admin-muted">Loading private AWS images…</p> : visibleMedia.length ? <div className="admin-destination-picker__grid">{renderedMedia.map((image) => <button type="button" className={`admin-destination-image ${image.id === value ? 'is-selected' : ''}`} key={image.id} onClick={() => chooseImage(image.id)}><span className="admin-destination-image__preview">{image.url ? <img src={String(image.url)} alt={String(image.filename || '')} loading="lazy" decoding="async" /> : null}</span><small>{String(image.filename || image.id)}</small></button>)}</div> : <p className="admin-muted">No private AWS images found in this folder.</p>}{folder && visibleMedia.length > displayLimit ? <div className="admin-media-pagination"><span>More loaded images are hidden for performance.</span><button type="button" className="admin-secondary" onClick={() => setDisplayLimit((current) => current + 24)}>Show more loaded</button></div> : null}{hasMore && onLoadMore ? <div className="admin-media-pagination"><span>More media is available.</span><button type="button" className="admin-secondary" disabled={loadingMore} onClick={() => void onLoadMore()}>{loadingMore ? 'Loading…' : 'Load more images'}</button></div> : null}</div></section></div> : null}{required ? <input className="admin-media-choice__required" tabIndex={-1} required value={value} onChange={() => undefined} aria-label={label} /> : null}</div>
 }
 
 type DestinationImage = string | { id: string; filename?: string; url?: string }
@@ -871,6 +1003,9 @@ function HomeDestinationsPage() {
   const { startLoading } = useAdminLoader()
   const [destinations, setDestinations] = useState<Destination[]>([])
   const [media, setMedia] = useState<Doc[]>([])
+  const [mediaPage, setMediaPage] = useState(1)
+  const [mediaTotalPages, setMediaTotalPages] = useState(1)
+  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [saving, setSaving] = useState(false)
@@ -884,10 +1019,18 @@ function HomeDestinationsPage() {
     try {
       const [data, mediaData] = await Promise.all([
         api('/globals/home-destinations?depth=2'),
-        api('/media?limit=200&sort=-createdAt'),
+        api('/media?limit=200&page=1&sort=-createdAt'),
       ])
-      setDestinations(data.destinations || [])
-      setMedia(mediaData.docs || [])
+      const loadedDestinations: Destination[] = data.destinations || []
+      const pageDocs = (mediaData.docs || []).map(withAdminPreviewUrl)
+      const selectedDocs = loadedDestinations
+        .flatMap((destination) => destination.images || [])
+        .filter((item): item is Doc => Boolean(item && typeof item === 'object' && 'id' in item))
+        .map(withAdminPreviewUrl)
+      setDestinations(loadedDestinations)
+      setMedia(mergeMediaDocs(pageDocs, selectedDocs))
+      setMediaPage(Number(mediaData.page || 1))
+      setMediaTotalPages(Number(mediaData.totalPages || 1))
       const folderData = await api('/globals/media-folders').catch(() => ({ folders: [] }))
       setFolders((folderData.folders || []).map((folder: { name: string }) => folder.name).filter(Boolean))
     } catch (err) {
@@ -898,6 +1041,22 @@ function HomeDestinationsPage() {
   }, [startLoading])
 
   useEffect(() => { const timer = window.setTimeout(() => { void load() }, 0); return () => window.clearTimeout(timer) }, [load])
+
+  async function loadMoreMedia() {
+    if (loadingMoreMedia || mediaPage >= mediaTotalPages) return
+    setLoadingMoreMedia(true)
+    try {
+      const nextPage = mediaPage + 1
+      const response = await api(`/media?limit=200&page=${nextPage}&sort=-createdAt`)
+      setMedia((current) => mergeMediaDocs(current, (response.docs || []).map(withAdminPreviewUrl)))
+      setMediaPage(Number(response.page || nextPage))
+      setMediaTotalPages(Number(response.totalPages || mediaTotalPages))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load more images.')
+    } finally {
+      setLoadingMoreMedia(false)
+    }
+  }
 
   async function save() {
     setSaving(true)
@@ -949,7 +1108,7 @@ function HomeDestinationsPage() {
         const doc = uploaded.doc || uploaded
         if (doc?.id) {
           uploadedIds.push(doc.id)
-          setMedia((items) => [doc, ...items.filter((item) => item.id !== doc.id)])
+          setMedia((items) => [withAdminPreviewUrl(doc), ...items.filter((item) => item.id !== doc.id)])
         }
       }
       if (uploadedIds.length) setDestinations((items) => items.map((item, index) => index === destinationIndex ? { ...item, images: [...(item.images || []), ...uploadedIds] } : item))
@@ -961,16 +1120,31 @@ function HomeDestinationsPage() {
     }
   }
 
-  return <>
-    <div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>Homepage city snaps</h1><p className="admin-muted">Edit the city labels and review the rotating photos used on the homepage.</p></div><button className="admin-primary" onClick={() => void save()} disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</button></div>
-    {error ? <p className="admin-error">{error}</p> : null}
-    {message ? <p className="admin-muted">{message}</p> : null}
-    <div className="admin-destination-grid">{destinations.map((destination, index) => <div className="admin-welcome" key={destination.id || index}>
-      <label className="admin-form"><span>City name</span><input value={destination.city || ''} onChange={(event) => setDestinations((items) => items.map((item, itemIndex) => itemIndex === index ? { ...item, city: event.target.value } : item))} /></label>
-      <p className="admin-muted">{destination.images?.length || 0} rotating photo{destination.images?.length === 1 ? '' : 's'} attached.</p>
-      <div className="admin-destination-picker"><div className="admin-destination-picker__header"><strong>Select photos</strong><div className="admin-destination-picker__actions"><label className="admin-secondary admin-upload-button">Upload new image<input type="file" accept="image/*" multiple disabled={Boolean(uploadProgress)} onChange={(event) => { void uploadForDestination(index, event.target.files); event.currentTarget.value = '' }} /></label><button type="button" className="admin-secondary" onClick={() => { setOpenGalleryFor((current) => current === index ? null : index); setGalleryFolder('') }}>{openGalleryFor === index ? 'Hide gallery' : 'Choose from gallery'}</button></div></div>{uploadProgress ? <UploadProgress progress={uploadProgress} /> : null}{openGalleryFor === index ? (galleryFolder === '' ? <div className="admin-picker-folders">{[{ name: 'Unsorted', id: '__unsorted__' }, ...folders.map((folder) => ({ name: folder, id: folder }))].map((folder) => <button type="button" className="admin-picker-folder" key={folder.id} onClick={() => setGalleryFolder(folder.id)}><FolderOpen size={20} /><strong>{folder.name}</strong><small>{media.filter((image) => folder.id === '__unsorted__' ? !image.folder : image.folder === folder.id).length} images</small></button>)}</div> : <><button type="button" className="admin-secondary admin-picker-back" onClick={() => setGalleryFolder('')}>← Back to folders</button>{media.filter((image) => galleryFolder === '__unsorted__' ? !image.folder : image.folder === galleryFolder).length ? <div className="admin-destination-picker__grid">{media.filter((image) => galleryFolder === '__unsorted__' ? !image.folder : image.folder === galleryFolder).map((image) => { const selected = destination.images?.some((item) => (typeof item === 'string' ? item : item.id) === image.id) || false; return <label className={`admin-destination-image ${selected ? 'is-selected' : ''}`} key={image.id}><input type="checkbox" checked={selected} onChange={() => toggleImage(index, image.id)} /><span className="admin-destination-image__preview">{image.url ? <img src={String(image.url)} alt={String(image.filename || '')} /> : null}</span><small>{String(image.filename || image.id)}</small></label> })}</div> : <p className="admin-muted">No images in this folder yet.</p>}</>) : null}</div>
-    </div>)}</div>
-  </>
+  return (
+    <>
+      <div className="admin-page-heading"><div><p className="admin-eyebrow">WEBSITE</p><h1>Homepage city snaps</h1><p className="admin-muted">Edit the city labels and review the rotating photos used on the homepage.</p></div><button className="admin-primary" onClick={() => void save()} disabled={saving}>{saving ? 'Saving…' : 'Save changes'}</button></div>
+      {error ? <p className="admin-error">{error}</p> : null}
+      {message ? <p className="admin-muted">{message}</p> : null}
+      <div className="admin-destination-grid">
+        {destinations.map((destination, index) => <div className="admin-welcome" key={destination.id || index}>
+          <label className="admin-form"><span>City name</span><input value={destination.city || ''} onChange={(event) => setDestinations((items) => items.map((item, itemIndex) => itemIndex === index ? { ...item, city: event.target.value } : item))} /></label>
+          <p className="admin-muted">{destination.images?.length || 0} rotating photo{destination.images?.length === 1 ? '' : 's'} attached.</p>
+          <div className="admin-destination-picker">
+            <div className="admin-destination-picker__header"><strong>Select photos</strong><div className="admin-destination-picker__actions"><label className="admin-secondary admin-upload-button">Upload new image<input type="file" accept="image/*" multiple disabled={Boolean(uploadProgress)} onChange={(event) => { void uploadForDestination(index, event.target.files); event.currentTarget.value = '' }} /></label><button type="button" className="admin-secondary" onClick={() => { setOpenGalleryFor((current) => current === index ? null : index); setGalleryFolder('') }}>{openGalleryFor === index ? 'Hide gallery' : 'Choose from gallery'}</button></div></div>
+            {uploadProgress ? <UploadProgress progress={uploadProgress} /> : null}
+            {openGalleryFor === index ? (galleryFolder === '' ? <>
+              <div className="admin-picker-folders">{[{ name: 'Unsorted', id: '__unsorted__' }, ...folders.map((folder) => ({ name: folder, id: folder }))].map((folder) => <button type="button" className="admin-picker-folder" key={folder.id} onClick={() => setGalleryFolder(folder.id)}><FolderOpen size={20} /><strong>{folder.name}</strong><small>{media.filter((image) => folder.id === '__unsorted__' ? !image.folder : image.folder === folder.id).length} images</small></button>)}</div>
+              {mediaPage < mediaTotalPages ? <div className="admin-media-pagination"><button type="button" className="admin-secondary" disabled={loadingMoreMedia} onClick={() => void loadMoreMedia()}>{loadingMoreMedia ? 'Loading…' : 'Load more images'}</button></div> : null}
+            </> : <>
+              <button type="button" className="admin-secondary admin-picker-back" onClick={() => setGalleryFolder('')}>← Back to folders</button>
+              {media.filter((image) => galleryFolder === '__unsorted__' ? !image.folder : image.folder === galleryFolder).length ? <div className="admin-destination-picker__grid">{media.filter((image) => galleryFolder === '__unsorted__' ? !image.folder : image.folder === galleryFolder).map((image) => { const selected = destination.images?.some((item) => (typeof item === 'string' ? item : item.id) === image.id) || false; return <label className={`admin-destination-image ${selected ? 'is-selected' : ''}`} key={image.id}><input type="checkbox" checked={selected} onChange={() => toggleImage(index, image.id)} /><span className="admin-destination-image__preview">{image.url ? <img src={String(image.url)} alt={String(image.filename || '')} /> : null}</span><small>{String(image.filename || image.id)}</small></label> })}</div> : <p className="admin-muted">No images in this folder yet.</p>}
+              {mediaPage < mediaTotalPages ? <div className="admin-media-pagination"><button type="button" className="admin-secondary" disabled={loadingMoreMedia} onClick={() => void loadMoreMedia()}>{loadingMoreMedia ? 'Loading…' : 'Load more images'}</button></div> : null}
+            </>) : null}
+          </div>
+        </div>)}
+      </div>
+    </>
+  )
 }
 
 function UploadProgress({ progress }: { progress: { current: number; total: number; phase: string; fileName: string } }) {
@@ -979,24 +1153,187 @@ function UploadProgress({ progress }: { progress: { current: number; total: numb
 }
 
 function MediaPage() {
+  const router = useRouter()
   const { startLoading } = useAdminLoader()
   const [files, setFiles] = useState<File[]>([])
   const [uploading, setUploading] = useState(false)
   const [message, setMessage] = useState('')
   const [media, setMedia] = useState<ListResponse | null>(null)
   const [allMedia, setAllMedia] = useState<Doc[]>([])
+  const [mediaPage, setMediaPage] = useState(1)
+  const [mediaTotalPages, setMediaTotalPages] = useState(1)
+  const [loadingMoreMedia, setLoadingMoreMedia] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number; phase: string; fileName: string } | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [folders, setFolders] = useState<string[]>([])
   const [selectedFolder, setSelectedFolder] = useState('')
-  const load = useCallback(async () => { const stopLoading = startLoading('Loading media library…'); try { const [mediaData, folderData] = await Promise.all([api('/media?limit=200&sort=-createdAt'), api('/globals/media-folders').catch(() => ({ folders: [] }))]); const docs = mediaData.docs || []; setAllMedia(docs); setMedia({ ...mediaData, docs: selectedFolder ? docs.filter((doc: Doc) => selectedFolder === '__unsorted__' ? !doc.folder : doc.folder === selectedFolder) : [] }); setFolders((folderData.folders || []).map((folder: { name: string }) => folder.name).filter(Boolean)) } finally { stopLoading() } }, [selectedFolder, startLoading])
-  useEffect(() => { const timer = window.setTimeout(() => { void load().catch(() => setMedia(null)) }, 0); return () => window.clearTimeout(timer) }, [load])
+  const [coverPickerFor, setCoverPickerFor] = useState<Doc | null>(null)
+  const [galleries, setGalleries] = useState<Doc[]>([])
+  const [galleryPage, setGalleryPage] = useState(1)
+  const [galleryHasMore, setGalleryHasMore] = useState(false)
+  const [loadingGalleries, setLoadingGalleries] = useState(false)
+  const [loadingMoreGalleries, setLoadingMoreGalleries] = useState(false)
+  const [savingCover, setSavingCover] = useState(false)
+  const [coverError, setCoverError] = useState('')
+  const coverModalRef = useRef<HTMLElement | null>(null)
+  const coverTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const galleryRequestRef = useRef(0)
+  const savingCoverRef = useRef(false)
+  useEffect(() => {
+    savingCoverRef.current = savingCover
+  }, [savingCover])
+  const load = useCallback(async () => { const stopLoading = startLoading('Loading media library…'); setMessage(''); try { const [mediaData, folderData] = await Promise.all([api('/media?limit=200&page=1&sort=-createdAt'), api('/globals/media-folders').catch(() => ({ folders: [] }))]); const docs = (mediaData.docs || []).map(withAdminPreviewUrl); setAllMedia(docs); setMedia({ ...mediaData, docs: selectedFolder ? docs.filter((doc: Doc) => selectedFolder === '__unsorted__' ? !doc.folder : doc.folder === selectedFolder) : [] }); setMediaPage(Number(mediaData.page || 1)); setMediaTotalPages(Number(mediaData.totalPages || 1)); setFolders((folderData.folders || []).map((folder: { name: string }) => folder.name).filter(Boolean)) } catch (err) { setMedia(null); setMessage(err instanceof Error ? err.message : 'Could not load the media library.'); throw err } finally { stopLoading() } }, [selectedFolder, startLoading])
+  useEffect(() => { const timer = window.setTimeout(() => { void load().catch(() => undefined) }, 0); return () => window.clearTimeout(timer) }, [load])
+  async function loadMoreMedia() {
+    if (loadingMoreMedia || mediaPage >= mediaTotalPages) return
+    setLoadingMoreMedia(true)
+    setMessage('')
+    try {
+      const nextPage = mediaPage + 1
+      const response = await api(`/media?limit=200&page=${nextPage}&sort=-createdAt`)
+      const nextDocs = (response.docs || []).map(withAdminPreviewUrl)
+      const merged = mergeMediaDocs(allMedia, nextDocs)
+      setAllMedia(merged)
+      setMedia((current) => current ? {
+        ...current,
+        docs: selectedFolder ? merged.filter((doc) => selectedFolder === '__unsorted__' ? !doc.folder : doc.folder === selectedFolder) : [],
+        totalDocs: Number(response.totalDocs || current.totalDocs),
+      } : current)
+      setMediaPage(Number(response.page || nextPage))
+      setMediaTotalPages(Number(response.totalPages || mediaTotalPages))
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : 'Could not load more images.')
+    } finally {
+      setLoadingMoreMedia(false)
+    }
+  }
   async function createFolder() { const name = window.prompt('New folder name'); const normalized = name?.trim(); if (!normalized || folders.includes(normalized)) return; const stopLoading = startLoading('Creating folder…'); try { await api('/globals/media-folders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folders: [...folders.map((item) => ({ name: item })), { name: normalized }] }) }); setFolders((items) => [...items, normalized]); setSelectedFolder(normalized); setMessage(`Folder “${normalized}” created.`) } catch (err) { setMessage(err instanceof Error ? err.message : 'Could not create folder.') } finally { stopLoading() } }
   async function renameFolder(oldName: string) { const name = window.prompt('Rename folder', oldName); const normalized = name?.trim(); if (!normalized || normalized === oldName || folders.includes(normalized)) return; const stopLoading = startLoading('Renaming folder…'); try { await api('/globals/media-folders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folders: folders.map((item) => ({ name: item === oldName ? normalized : item })) }) }); const affected = allMedia.filter((doc) => doc.folder === oldName); await Promise.all(affected.map((doc) => api(`/media/${doc.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ folder: normalized }) }))); setFolders((items) => items.map((item) => item === oldName ? normalized : item)); setAllMedia((items) => items.map((doc) => doc.folder === oldName ? { ...doc, folder: normalized } : doc)); if (selectedFolder === oldName) setSelectedFolder(normalized); setMessage(`Folder renamed to “${normalized}”.`) } catch (err) { setMessage(err instanceof Error ? err.message : 'Could not rename folder.') } finally { stopLoading() } }
   async function upload() { if (!files.length) return; setUploading(true); setMessage(''); const stopLoading = startLoading('Uploading images…'); let completed = 0; const selectedFiles = [...files]; setUploadProgress({ current: 0, total: selectedFiles.length, phase: 'Preparing', fileName: selectedFiles[0].name }); try { for (const [fileIndex, file] of selectedFiles.entries()) { setUploadProgress({ current: fileIndex, total: selectedFiles.length, phase: 'Compressing', fileName: file.name }); const uploadedFile = await compressImage(file); setUploadProgress({ current: fileIndex + 1, total: selectedFiles.length, phase: 'Uploading', fileName: uploadedFile.name }); const body = new FormData(); body.append('file', uploadedFile); if (selectedFolder) body.append('_payload', JSON.stringify({ folder: selectedFolder })); await api('/media', { method: 'POST', body }); completed += 1; } setFiles([]); setMessage(`${completed} file${completed === 1 ? '' : 's'} uploaded successfully.`); await load() } catch (err) { setMessage(err instanceof Error ? err.message : 'Upload failed.') } finally { setUploading(false); setUploadProgress(null); stopLoading() } }
   async function removeMedia(doc: Doc) { if (!window.confirm(`Delete ${String(doc.filename || 'this image')} permanently?`)) return; setDeleting(doc.id); const stopLoading = startLoading('Deleting image…'); try { await api(`/media/${doc.id}`, { method: 'DELETE' }); setAllMedia((items) => items.filter((item) => item.id !== doc.id)); setMedia((current) => current ? { ...current, docs: current.docs.filter((item) => item.id !== doc.id), totalDocs: Math.max(0, current.totalDocs - 1) } : current); setMessage('Image deleted.') } catch (err) { setMessage(err instanceof Error ? err.message : 'Could not delete image.') } finally { setDeleting(null); stopLoading() } }
+  function closeCoverPicker() {
+    galleryRequestRef.current += 1
+    setCoverPickerFor(null)
+    setLoadingGalleries(false)
+    setLoadingMoreGalleries(false)
+    setCoverError('')
+  }
+  useEffect(() => {
+    if (!coverPickerFor) return
+    const focusPanel = () => coverModalRef.current?.querySelector<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')?.focus()
+    const timer = window.setTimeout(focusPanel, 0)
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (!savingCoverRef.current) closeCoverPicker()
+        return
+      }
+      if (event.key !== 'Tab' || !coverModalRef.current) return
+      const focusable = Array.from(coverModalRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+      if (!focusable.length) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('keydown', handleKeyDown)
+      window.setTimeout(() => coverTriggerRef.current?.focus(), 0)
+    }
+  }, [coverPickerFor])
+  async function openCoverPicker(doc: Doc, trigger?: HTMLButtonElement) {
+    const requestId = galleryRequestRef.current + 1
+    galleryRequestRef.current = requestId
+    coverTriggerRef.current = trigger || null
+    setCoverPickerFor(doc)
+    setCoverError('')
+    setGalleries([])
+    setGalleryPage(1)
+    setGalleryHasMore(false)
+    setLoadingGalleries(true)
+    try {
+      const response = await api('/galleries?limit=50&page=1&sort=-createdAt&depth=1')
+      if (galleryRequestRef.current !== requestId) return
+      setGalleries(response.docs || [])
+      setGalleryPage(Number(response.page || 1))
+      setGalleryHasMore(Boolean(response.hasNextPage ?? Number(response.page || 1) < Number(response.totalPages || 1)))
+    } catch (err) {
+      if (galleryRequestRef.current !== requestId) return
+      if (err instanceof Error && err.message === 'AUTH_REQUIRED') router.replace('/login')
+      else setCoverError(err instanceof Error ? err.message : 'Could not load galleries.')
+    } finally {
+      if (galleryRequestRef.current === requestId) setLoadingGalleries(false)
+    }
+  }
+  async function loadMoreGalleries() {
+    if (!galleryHasMore || loadingMoreGalleries || !coverPickerFor) return
+    const requestId = galleryRequestRef.current
+    const nextPage = galleryPage + 1
+    setLoadingMoreGalleries(true)
+    setCoverError('')
+    try {
+      const response = await api(`/galleries?limit=50&page=${nextPage}&sort=-createdAt&depth=1`)
+      if (galleryRequestRef.current !== requestId) return
+      const nextDocs: Doc[] = response.docs || []
+      setGalleries((current) => {
+        const currentIds = new Set(current.map((item) => item.id))
+        return [...current, ...nextDocs.filter((item) => !currentIds.has(item.id))]
+      })
+      setGalleryPage(Number(response.page || nextPage))
+      setGalleryHasMore(Boolean(response.hasNextPage ?? Number(response.page || nextPage) < Number(response.totalPages || nextPage)))
+    } catch (err) {
+      if (galleryRequestRef.current !== requestId) return
+      if (err instanceof Error && err.message === 'AUTH_REQUIRED') router.replace('/login')
+      else setCoverError(err instanceof Error ? err.message : 'Could not load more galleries.')
+    } finally {
+      if (galleryRequestRef.current === requestId) setLoadingMoreGalleries(false)
+    }
+  }
+  async function setGalleryCover(gallery: Doc) {
+    if (!coverPickerFor || relationId(gallery.coverImage) === coverPickerFor.id) return
+    setSavingCover(true)
+    setCoverError('')
+    const stopLoading = startLoading('Updating gallery cover…')
+    try {
+      await api(`/galleries/${gallery.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ coverImage: coverPickerFor.id }),
+      })
+      setGalleries((items) => items.map((item) => item.id === gallery.id ? { ...item, coverImage: coverPickerFor.id } : item))
+      closeCoverPicker()
+      setMessage(`Cover image set for “${String(gallery.title || gallery.id)}”.`)
+    } catch (err) {
+      if (err instanceof Error && err.message === 'AUTH_REQUIRED') router.replace('/login')
+      else setCoverError(err instanceof Error ? err.message : 'Could not update the gallery cover.')
+    } finally {
+      setSavingCover(false)
+      stopLoading()
+    }
+  }
   const folderCards = [{ id: '__unsorted__', name: 'Unsorted', count: allMedia.filter((doc) => !doc.folder).length }, ...folders.map((folder) => ({ id: folder, name: folder, count: allMedia.filter((doc) => doc.folder === folder).length }))]
-  return <><div className="admin-page-heading"><div><p className="admin-eyebrow">ASSETS</p><h1>Media library</h1><p className="admin-muted">Private S3-backed images shared by events, galleries, and homepage cards.</p></div></div><div className="admin-media-folders"><strong>Folders</strong><button type="button" className="admin-secondary" onClick={() => void createFolder()}>Create folder</button></div><div className="admin-upload"><div><h2>Upload images</h2><p className="admin-muted">{selectedFolder ? `New uploads will be added to “${selectedFolder === '__unsorted__' ? 'Unsorted' : selectedFolder}”.` : 'Open a folder first, then upload images into it.'}</p></div><label className="admin-file-picker"><span>Choose images</span><input type="file" accept="image/*" multiple disabled={uploading || !selectedFolder} onChange={(e) => setFiles(Array.from(e.target.files || []))} /></label><div className="admin-upload__files">{files.length ? files.map((file) => <span key={file.name}>{file.name}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles((current) => current.filter((item) => item !== file))}>×</button></span>) : <span className="admin-upload__empty">{selectedFolder ? 'No files selected' : 'Select a folder to upload'}</span>}</div>{uploadProgress ? <UploadProgress progress={uploadProgress} /> : null}<button className="admin-primary" disabled={!files.length || uploading || !selectedFolder} onClick={() => void upload()}>{uploading ? 'Uploading…' : `Upload ${files.length || ''} file${files.length === 1 ? '' : 's'}`}</button>{message ? <p className="admin-muted">{message}</p> : null}</div>{!selectedFolder ? <div className="admin-folder-grid">{folderCards.map((folder) => <div className="admin-folder-card" key={folder.id} role="button" tabIndex={0} onClick={() => setSelectedFolder(folder.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setSelectedFolder(folder.id) }}><FolderOpen size={28} /><strong>{folder.name}</strong><small>{folder.count} image{folder.count === 1 ? '' : 's'}</small>{folder.id !== '__unsorted__' ? <button type="button" className="admin-folder-card__rename" onClick={(event) => { event.stopPropagation(); void renameFolder(folder.name) }}><Pencil size={13} /> Rename</button> : null}</div>)}</div> : <><div className="admin-folder-heading"><button type="button" className="admin-secondary" onClick={() => setSelectedFolder('')}>← Back to folders</button><h2>{selectedFolder === '__unsorted__' ? 'Unsorted' : selectedFolder}</h2></div><div className="admin-media-grid">{media?.docs.map((doc) => <div className="admin-media-card" key={doc.id}><div className="admin-media-card__image">{doc.url ? <img loading="lazy" decoding="async" src={String(doc.url)} alt={String(doc.alt || doc.filename || '')} /> : null}</div><strong>{String(doc.filename || doc.id)}</strong><small>{text(doc.filesize)}</small><button type="button" className="admin-danger" disabled={deleting === doc.id} onClick={() => void removeMedia(doc)}>{deleting === doc.id ? 'Deleting…' : 'Delete image'}</button></div>)}</div></>}</>
+  return (
+    <>
+      <div className="admin-page-heading"><div><p className="admin-eyebrow">ASSETS</p><h1>Media library</h1><p className="admin-muted">Private S3-backed images shared by events, galleries, and homepage cards.</p></div></div>
+      <div className="admin-media-folders"><strong>Folders</strong><button type="button" className="admin-secondary" onClick={() => void createFolder()}>Create folder</button></div>
+      <div className="admin-upload"><div><h2>Upload images</h2><p className="admin-muted">{selectedFolder ? `New uploads will be added to “${selectedFolder === '__unsorted__' ? 'Unsorted' : selectedFolder}”.` : 'Open a folder first, then upload images into it.'}</p></div><label className="admin-file-picker"><span>Choose images</span><input type="file" accept="image/*" multiple disabled={uploading || !selectedFolder} onChange={(e) => setFiles(Array.from(e.target.files || []))} /></label><div className="admin-upload__files">{files.length ? files.map((file) => <span key={file.name}>{file.name}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles((current) => current.filter((item) => item !== file))}>×</button></span>) : <span className="admin-upload__empty">{selectedFolder ? 'No files selected' : 'Select a folder to upload'}</span>}</div>{uploadProgress ? <UploadProgress progress={uploadProgress} /> : null}<button className="admin-primary" disabled={!files.length || uploading || !selectedFolder} onClick={() => void upload()}>{uploading ? 'Uploading…' : `Upload ${files.length || ''} file${files.length === 1 ? '' : 's'}`}</button>{message ? <p className="admin-muted">{message}</p> : null}</div>
+      {!selectedFolder ? <>
+        <div className="admin-folder-grid">{folderCards.map((folder) => <div className="admin-folder-card" key={folder.id} role="button" tabIndex={0} onClick={() => setSelectedFolder(folder.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') setSelectedFolder(folder.id) }}><FolderOpen size={28} /><strong>{folder.name}</strong><small>{folder.count} image{folder.count === 1 ? '' : 's'}</small>{folder.id !== '__unsorted__' ? <button type="button" className="admin-folder-card__rename" onClick={(event) => { event.stopPropagation(); void renameFolder(folder.name) }}><Pencil size={13} /> Rename</button> : null}</div>)}</div>
+        {mediaPage < mediaTotalPages ? <div className="admin-media-pagination"><button type="button" className="admin-secondary" disabled={loadingMoreMedia} onClick={() => void loadMoreMedia()}>{loadingMoreMedia ? 'Loading…' : 'Load more images'}</button></div> : null}
+      </> : <>
+        <div className="admin-folder-heading"><button type="button" className="admin-secondary" onClick={() => setSelectedFolder('')}>← Back to folders</button><h2>{selectedFolder === '__unsorted__' ? 'Unsorted' : selectedFolder}</h2></div>
+        <div className="admin-media-grid">{media?.docs.map((doc) => <div className="admin-media-card" key={doc.id}><div className="admin-media-card__image">{doc.url ? <img loading="lazy" decoding="async" src={String(doc.url)} alt={String(doc.alt || doc.filename || '')} /> : null}</div><strong>{String(doc.filename || doc.id)}</strong><small>{text(doc.filesize)}</small><button type="button" className="admin-secondary admin-media-card__cover" onClick={(event) => void openCoverPicker(doc, event.currentTarget)}>Set as gallery cover</button><button type="button" className="admin-danger" disabled={deleting === doc.id} onClick={() => void removeMedia(doc)}>{deleting === doc.id ? 'Deleting…' : 'Delete image'}</button></div>)}</div>
+        {mediaPage < mediaTotalPages ? <div className="admin-media-pagination"><button type="button" className="admin-secondary" disabled={loadingMoreMedia} onClick={() => void loadMoreMedia()}>{loadingMoreMedia ? 'Loading…' : 'Load more images'}</button></div> : null}
+      </>}
+      {coverPickerFor ? <div className="admin-media-modal" role="dialog" aria-modal="true" aria-label="Set gallery cover"><button type="button" className="admin-media-modal__backdrop" aria-label="Close gallery cover picker" onClick={() => { if (!savingCover) closeCoverPicker() }} /><section ref={coverModalRef} className="admin-media-modal__panel"><header className="admin-media-modal__header"><div><p className="admin-eyebrow">GALLERY COVER</p><h2>Use this image as cover</h2><p className="admin-muted">Choose which gallery should use “{String(coverPickerFor.filename || coverPickerFor.id)}”.</p></div><button type="button" className="admin-icon-button admin-media-modal__close" onClick={() => { if (!savingCover) closeCoverPicker() }} aria-label="Close gallery cover picker"><X size={22} /></button></header><div className="admin-media-modal__body">{coverError ? <p className="admin-error" role="alert">{coverError}</p> : null}{loadingGalleries ? <p className="admin-muted">Loading galleries…</p> : galleries.length ? <><div className="admin-picker-folders admin-cover-gallery-list">{galleries.map((gallery) => { const current = relationId(gallery.coverImage) === coverPickerFor.id; return <button type="button" className="admin-picker-folder" key={gallery.id} disabled={savingCover || current} onClick={() => void setGalleryCover(gallery)}><strong>{String(gallery.title || gallery.id)}</strong><small>{current ? 'Current cover' : 'Set this image as cover'}</small></button> })}</div>{galleryHasMore ? <div className="admin-media-pagination"><span>More galleries are available.</span><button type="button" className="admin-secondary" disabled={loadingMoreGalleries} onClick={() => void loadMoreGalleries()}>{loadingMoreGalleries ? 'Loading…' : 'Load more galleries'}</button></div> : null}</> : <p className="admin-muted">No galleries found.</p>}</div></section></div> : null}
+    </>
+  )
 }
 
 function AdminAppContent({ section }: { section?: string[] }) {
@@ -1058,7 +1395,7 @@ function AdminAppContent({ section }: { section?: string[] }) {
   const isNewGallery = slug === 'galleries' && section?.[1] === 'new'
   const isNewPressRelease = slug === 'press-releases' && section?.[1] === 'new'
   const recordId = section?.[1] && section[1] !== 'new' ? section[1] : undefined
-  return <div className="admin-shell"><Sidebar open={open} close={() => setOpen(false)} /><div className="admin-main"><header className="admin-topbar"><button className="admin-icon-button admin-menu" onClick={() => setOpen(true)} aria-label="Open menu"><Menu size={21} /></button><div><span className="admin-topbar__crumb">LA Fashion Closet</span>{slug ? <><ChevronRight size={14} /><span>{labels[slug] || slug}</span></> : <><ChevronRight size={14} /><span>Overview</span></>}</div><Link href="/" className="admin-topbar__home">Visit site</Link></header><main className="admin-content">{isNewEvent ? <EventForm /> : recordId && slug === 'events' ? <EventForm id={recordId} /> : isNewGallery ? <GalleryForm /> : isNewPressRelease ? <PressReleaseForm /> : recordId && slug === 'press-releases' ? <PressReleaseForm id={recordId} /> : recordId && slug ? <RecordDetailPage slug={slug} id={recordId} /> : !slug ? <Overview /> : slug === 'media' ? <MediaPage /> : slug === 'home-destinations' ? <HomeDestinationsPage /> : <CollectionPage slug={slug} />}</main></div>{open ? <button className="admin-backdrop" onClick={() => setOpen(false)} aria-label="Close menu" /> : null}</div>
+  return <div className="admin-shell"><Sidebar open={open} close={() => setOpen(false)} /><div className="admin-main"><header className="admin-topbar"><button className="admin-icon-button admin-menu" onClick={() => setOpen(true)} aria-label="Open menu"><Menu size={21} /></button><div><span className="admin-topbar__crumb">LA Fashion Closet</span>{slug ? <><ChevronRight size={14} /><span>{labels[slug] || slug}</span></> : <><ChevronRight size={14} /><span>Overview</span></>}</div><Link href="/" className="admin-topbar__home">Visit site</Link></header><main className="admin-content">{isNewEvent ? <EventForm /> : recordId && slug === 'events' ? <EventForm id={recordId} /> : isNewGallery ? <GalleryForm /> : recordId && slug === 'galleries' ? <GalleryForm id={recordId} /> : isNewPressRelease ? <PressReleaseForm /> : recordId && slug === 'press-releases' ? <PressReleaseForm id={recordId} /> : recordId && slug ? <RecordDetailPage slug={slug} id={recordId} /> : !slug ? <Overview /> : slug === 'media' ? <MediaPage /> : slug === 'home-destinations' ? <HomeDestinationsPage /> : <CollectionPage slug={slug} />}</main></div>{open ? <button className="admin-backdrop" onClick={() => setOpen(false)} aria-label="Close menu" /> : null}</div>
 }
 
 export function AdminApp({ section }: { section?: string[] }) {

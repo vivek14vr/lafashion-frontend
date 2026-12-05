@@ -372,3 +372,4 @@ html.lafashion-loading body {
   .admin-toolbar { grid-template-columns:1fr; align-items:stretch; }
   .admin-toolbar > .admin-secondary, .admin-toolbar > .admin-download { width:100%; }
 }
+.admin-media-card__cover { width:100%; min-height:34px; margin-top:10px; padding-inline:8px; font-size:11px; }
