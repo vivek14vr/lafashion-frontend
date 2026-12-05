@@ -365,12 +365,25 @@ type RegistrationErrorBody = {
 } | null
 
 async function submitRegistrationCollection(path: string, data: unknown) {
-  const response = await fetch(`${getRequestApiUrl()}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-    cache: 'no-store',
-  })
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 30_000)
+  let response: Response
+  try {
+    response = await fetch(`${getRequestApiUrl()}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('The submission timed out. Please check your connection and try again.')
+    }
+    throw error
+  } finally {
+    clearTimeout(timeout)
+  }
 
   const body = (await response.json().catch(() => null)) as RegistrationErrorBody
 

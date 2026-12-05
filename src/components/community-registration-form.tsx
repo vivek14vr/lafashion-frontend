@@ -5,6 +5,7 @@ import {
   submitCommunityRegistration,
   type CommunityRegistrationPayload,
 } from '@/lib/api'
+import { focusFirstInvalidField } from '@/lib/form-validation'
 
 const ROLES = [
   { label: 'Content Creator', value: 'content_creator' },
@@ -158,6 +159,13 @@ export function CommunityRegistrationForm() {
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault()
     setError(null)
+    const formElement = event.currentTarget as HTMLFormElement
+
+    if (!formElement.checkValidity()) {
+      focusFirstInvalidField(formElement)
+      setError('Please complete all required fields before submitting.')
+      return
+    }
 
     if (form.role === 'other' && !form.roleOther.trim()) {
       setError('Please specify your role.')
@@ -212,7 +220,7 @@ export function CommunityRegistrationForm() {
   }
 
   return (
-    <form onSubmit={onSubmit} className="space-y-12">
+    <form onSubmit={onSubmit} noValidate className="space-y-12">
       <section className="space-y-5">
         <div>
           <p className="text-xs uppercase tracking-[0.22em] text-[var(--champagne)]">Step 1</p>
@@ -458,7 +466,7 @@ export function CommunityRegistrationForm() {
       </section>
 
       {error ? (
-        <p className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+        <p role="alert" aria-live="assertive" className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
           {error}
         </p>
       ) : null}
@@ -466,7 +474,7 @@ export function CommunityRegistrationForm() {
       <button
         type="submit"
         disabled={submitting}
-        className="inline-flex items-center justify-center rounded-full bg-[var(--champagne)] px-8 py-3.5 text-sm font-semibold uppercase tracking-[0.14em] text-[#14120f] transition hover:bg-[var(--cream)] disabled:cursor-not-allowed disabled:opacity-60"
+        className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[var(--champagne)] px-8 py-3.5 text-sm font-semibold uppercase tracking-[0.14em] text-[#14120f] transition hover:bg-[var(--cream)] disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
       >
         {submitting ? 'Submitting…' : 'Submit registration'}
       </button>

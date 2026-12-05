@@ -2,6 +2,7 @@
 
 import { useMemo, useState, type FormEvent } from 'react'
 import { submitRegistration, type RegistrationPayload } from '@/lib/api'
+import { focusFirstInvalidField } from '@/lib/form-validation'
 
 const LOCATIONS = [
   { label: 'NYFW', value: 'nyfw' },
@@ -184,6 +185,13 @@ export function ModelRegistrationForm() {
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault()
     setError(null)
+    const formElement = event.currentTarget as HTMLFormElement
+
+    if (!formElement.checkValidity()) {
+      focusFirstInvalidField(formElement)
+      setError('Please complete all required fields before submitting.')
+      return
+    }
 
     if (form.locations.length === 0) {
       setError('Please select at least one fashion week location.')
@@ -239,7 +247,7 @@ export function ModelRegistrationForm() {
   }
 
   return (
-    <form onSubmit={onSubmit} className="space-y-12">
+    <form onSubmit={onSubmit} noValidate className="space-y-12">
       {/* Identity */}
       <section className="space-y-5">
         <div>
@@ -602,7 +610,7 @@ export function ModelRegistrationForm() {
       </section>
 
       {error ? (
-        <p className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+        <p role="alert" aria-live="assertive" className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
           {error}
         </p>
       ) : null}
@@ -610,7 +618,7 @@ export function ModelRegistrationForm() {
       <button
         type="submit"
         disabled={submitting}
-        className="inline-flex items-center justify-center rounded-full bg-[var(--champagne)] px-8 py-3.5 text-sm font-semibold uppercase tracking-[0.14em] text-[#14120f] transition hover:bg-[var(--cream)] disabled:cursor-not-allowed disabled:opacity-60"
+        className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-[var(--champagne)] px-8 py-3.5 text-sm font-semibold uppercase tracking-[0.14em] text-[#14120f] transition hover:bg-[var(--cream)] disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
       >
         {submitting ? 'Submitting…' : 'Submit registration'}
       </button>
